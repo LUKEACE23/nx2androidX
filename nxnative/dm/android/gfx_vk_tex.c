@@ -283,9 +283,11 @@ void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
     if (im->layout == VK_IMAGE_LAYOUT_GENERAL) return;
     VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img, {im->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     im->layout = VK_IMAGE_LAYOUT_GENERAL;
-    // A new image's contents are undefined in Vulkan, where new Switch memory reads 0 (nxnative's Metal backend zeroes new textures too). Xenoblade Chronicles 3's water keeps
+    if (im->gl_ahb) return;
+    // A new image's contents are undefined in Vulkan, where new Switch memory reads 0
+
     // a texture that builds on its previous frame: made again by the switch to docked mode, it started from leftover memory, and blocks of it stayed on the water from then on.
     // So an image starts as zeros, before an upload or a draw replaces them. Block-compressed images can't be cleared; they are always uploaded
     const vkfmt_t *f = vk_fmt(im->nvn_format);
@@ -418,15 +420,50 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     int keyed = t->pool != NULL;
     // CPU-write marks affect uploads below, never storage identity. Packaged
     // initialization metadata may close a family but cannot split existing peers.
-    pthread_mutex_lock(&g_img_mu);
+        pthread_mutex_lock(&g_img_mu);
     vkimg_t *im = keyed ? texture_storage_lookup(&k, t) : nvn_hm_get(&g_by_serial, &t->serial);
     if (!im) {
-        if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
-        im = img_new(t, vk_fmt(k.d.format)); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
+        if (!keyed && !t->mem) {
+            AHardwareBuffer *ahb = vka_gl_ahb(t->serial);
+            if (ahb) {
+                im = calloc(1, sizeof *im);
+                im->w = t->d.width ? t->d.width : 1; im->h = t->d.height ? t->d.height : 1;
+                im->d = im->layers = im->levels = im->samples = 1; im->target = t->d.target; im->nvn_format = t->d.format;
+                im->fmt = f->vk; im->vtype = VK_IMAGE_VIEW_TYPE_2D; im->aspect = aspect_of(f);
+                im->usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                VkExternalMemoryImageCreateInfo ei = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+                VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei, 0, VK_IMAGE_TYPE_2D, f->vk, {im->w, im->h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, im->usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+                VkAndroidHardwareBufferPropertiesANDROID hp = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+                VkResult r = vkGetAndroidHardwareBufferPropertiesANDROID ? vkGetAndroidHardwareBufferPropertiesANDROID(V.dev, ahb, &hp) : VK_ERROR_EXTENSION_NOT_PRESENT;
+                uint32_t mt = UINT32_MAX;
+                if (!r) { mt = vk_mem_type(hp.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0); if (mt == UINT32_MAX) mt = vk_mem_type(hp.memoryTypeBits, 0, 0); if (mt == UINT32_MAX) r = VK_ERROR_FORMAT_NOT_SUPPORTED; }
+                if (!r) r = vkCreateImage(V.dev, &ci, NULL, &im->img);
+                VkImportAndroidHardwareBufferInfoANDROID ii = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, NULL, ahb};
+                VkMemoryDedicatedAllocateInfo di = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &ii, im->img, VK_NULL_HANDLE};
+                VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &di, hp.allocationSize, mt};
+                if (!r) r = vkAllocateMemory(V.dev, &ai, NULL, &im->mem);
+                if (!r) r = vkBindImageMemory(V.dev, im->img, im->mem, 0);
+                AHardwareBuffer_release(ahb);
+                if (r) {
+                    VKRED_ONCE(97, "GL texture AHardwareBuffer import failed (%d): %ux%u", r, im->w, im->h);
+                    if (im->img) vkDestroyImage(V.dev, im->img, NULL);
+                    if (im->mem) vkFreeMemory(V.dev, im->mem, NULL);
+                    free(im); im = NULL;
+                } else {
+                    im->gl_ahb = 1; im->gpu_w = 1; im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    VKLOG("GL texture imported from AHardwareBuffer: serial %llu %ux%u", (unsigned long long)t->serial, im->w, im->h);
+                }
+            }
+        }
+        if (!im) {
+            if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
+            im = img_new(t, vk_fmt(k.d.format)); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
+        }
         if (k.family) im->family_formats = texture_family_bit(t->d.format);
         im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size;
         if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
     }
+
     im->used = g_tex_frame;
     pthread_mutex_unlock(&g_img_mu);
     if (!vk_sub_open()) return __atomic_load_n(&im->looked, __ATOMIC_ACQUIRE) ? im : NULL;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
