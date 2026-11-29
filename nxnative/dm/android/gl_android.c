@@ -387,7 +387,7 @@ static struct { EGLDisplay dpy; EGLConfig cfg; EGLSurface surf; EGLContext ctx; 
     static ret h_##name(__VA_ARGS__)
 static void egl_init(void) {
     if (G.dpy) return;
-    setenv("DM_GL_ACTIVE", "1", 1);   // the Vulkan side needs no shader bundle (gfx_vk_shader.c vk_shaders_open)
+
     REAL(EGLDisplay, eglGetDisplay, void *); REAL(EGLBoolean, eglInitialize, EGLDisplay, EGLint *, EGLint *);
     G.dpy = r_eglGetDisplay(NULL); EGLint ma = 0, mi = 0;
     if (!G.dpy || !r_eglInitialize(G.dpy, &ma, &mi)) die("[gl] the device's EGL does not initialize");
@@ -553,4 +553,265 @@ void *dm_gl_import(const char *name) {
     for (const glw_ent *e = __start_swglw; e < __stop_swglw; e++) if (!strcmp(e->name, name)) return e->fn;
     void *d = dev_sym(name);
     return d ? tramp(d) : NULL;
+}
+
+// ---------- NVN <-> OpenGL ES interop (PR #847 / #1008: Scaleform 2D UI) ----------
+#include <stdatomic.h>
+
+typedef struct { GLuint game, ours; AHardwareBuffer *ahb; void *img; uint32_t w, h; } gl_share_t;
+typedef struct { uint64_t serial; AHardwareBuffer *ahb; } gl_bind_t;
+typedef struct { EGLContext ctx; GLuint fbo; GLenum att; GLuint tex; GLint level; } gl_fbatt_t;
+
+static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
+static gl_share_t g_sh[8]; static int g_nsh;
+static gl_bind_t g_sh_bind[32]; static int g_nsh_bind;
+static gl_fbatt_t g_fba[64]; static int g_nfba;
+static _Atomic int g_any_share;
+static _Atomic int g_any_bind;
+static _Thread_local GLenum g_pend_err;
+
+static GLuint ours_of(GLuint game) {
+    for (int i = 0; i < g_nsh; i++) if (g_sh[i].game == game) return g_sh[i].ours;
+    return game;
+}
+static GLuint remap_tex(GLuint name) {
+    if (!name || !atomic_load_explicit(&g_any_share, memory_order_acquire)) return name;
+    pthread_mutex_lock(&g_sh_mu); GLuint r = ours_of(name); pthread_mutex_unlock(&g_sh_mu); return r;
+}
+
+typedef struct {
+    void (*GetIntegerv)(GLenum, GLint *);
+    void (*BindTexture)(GLenum, GLuint);
+    void (*GetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint *);
+    void (*GetTexParameteriv)(GLenum, GLenum, GLint *);
+    void (*TexParameteri)(GLenum, GLenum, GLint);
+    void (*GenTextures)(GLsizei, GLuint *);
+    void (*DeleteTextures)(GLsizei, const GLuint *);
+    void (*CopyImageSubData)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
+    void (*BindFramebuffer)(GLenum, GLuint);
+    void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+    GLenum (*GetError)(void);
+    void (*Flush)(void);
+    void (*Finish)(void);
+    void (*ImageTexStorage)(GLenum, void *, const GLint *);
+    void (*ImageTexture2D)(GLenum, void *);
+    void *(*NativeClientBuffer)(const AHardwareBuffer *);
+    void *(*CreateImage)(EGLDisplay, EGLContext, EGLenum, void *, const EGLint *);
+    EGLBoolean (*DestroyImage)(EGLDisplay, void *);
+    void *(*CreateSync)(EGLDisplay, EGLenum, const EGLint *);
+    EGLint (*ClientWaitSync)(EGLDisplay, void *, EGLint, uint64_t);
+    EGLBoolean (*DestroySync)(EGLDisplay, void *);
+    EGLContext (*CurrentContext)(void);
+} gl_interop_fn_t;
+static gl_interop_fn_t GI;
+static pthread_once_t g_gi_once = PTHREAD_ONCE_INIT;
+static void gi_load(void) {
+#define L(f, n) GI.f = (__typeof__(GI.f))dev_sym(n)
+    L(GetIntegerv, "glGetIntegerv"); L(BindTexture, "glBindTexture");
+    L(GetTexLevelParameteriv, "glGetTexLevelParameteriv"); L(GetTexParameteriv, "glGetTexParameteriv");
+    L(TexParameteri, "glTexParameteri"); L(GenTextures, "glGenTextures"); L(DeleteTextures, "glDeleteTextures");
+    L(CopyImageSubData, "glCopyImageSubData"); L(BindFramebuffer, "glBindFramebuffer");
+    L(FramebufferTexture2D, "glFramebufferTexture2D"); L(GetError, "glGetError");
+    L(Flush, "glFlush"); L(Finish, "glFinish");
+    L(ImageTexStorage, "glEGLImageTargetTexStorageEXT"); L(ImageTexture2D, "glEGLImageTargetTexture2DOES");
+    L(NativeClientBuffer, "eglGetNativeClientBufferANDROID"); L(CreateImage, "eglCreateImageKHR");
+    L(DestroyImage, "eglDestroyImageKHR"); L(CreateSync, "eglCreateSyncKHR");
+    L(ClientWaitSync, "eglClientWaitSyncKHR"); L(DestroySync, "eglDestroySyncKHR");
+    L(CurrentContext, "eglGetCurrentContext");
+#undef L
+}
+
+static void share_free(gl_share_t *s) {
+    if (s->ours && GI.DeleteTextures) GI.DeleteTextures(1, &s->ours);
+    if (s->img && GI.DestroyImage) GI.DestroyImage(G.dpy, s->img);
+    if (s->ahb) AHardwareBuffer_release(s->ahb);
+    *s = g_sh[--g_nsh];
+}
+
+static gl_share_t *share_make(GLuint game, uint32_t w, uint32_t h) {
+    if (g_nsh == 8 || !GI.NativeClientBuffer || !GI.CreateImage || !(GI.ImageTexStorage || GI.ImageTexture2D)) return NULL;
+    AHardwareBuffer_Desc ad = {.width = w, .height = h, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                               .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_CPU_READ_RARELY};
+    gl_share_t s = {.game = game, .w = w, .h = h};
+    if (AHardwareBuffer_allocate(&ad, &s.ahb) || !s.ahb) return NULL;
+    const EGLint ia[] = {0x30D2, EGL_TRUE, EGL_NONE};
+    s.img = GI.CreateImage(G.dpy, NULL, 0x3140, GI.NativeClientBuffer(s.ahb), ia);
+    if (!s.img) { AHardwareBuffer_release(s.ahb); return NULL; }
+    GLint was = 0, minf = 0x2601, magf = 0x2601, ws = 0x812F, wt = 0x812F;
+    GI.GetIntegerv(GL_TEXTURE_BINDING_2D, &was);
+    GI.BindTexture(GL_TEXTURE_2D, game);
+    GI.GetTexParameteriv(GL_TEXTURE_2D, 0x2801, &minf); GI.GetTexParameteriv(GL_TEXTURE_2D, 0x2800, &magf);
+    GI.GetTexParameteriv(GL_TEXTURE_2D, 0x2802, &ws); GI.GetTexParameteriv(GL_TEXTURE_2D, 0x2803, &wt);
+    GI.GenTextures(1, &s.ours);
+    GI.BindTexture(GL_TEXTURE_2D, s.ours);
+    if (GI.ImageTexStorage) GI.ImageTexStorage(GL_TEXTURE_2D, s.img, NULL); else GI.ImageTexture2D(GL_TEXTURE_2D, s.img);
+    GI.TexParameteri(GL_TEXTURE_2D, 0x2801, minf); GI.TexParameteri(GL_TEXTURE_2D, 0x2800, magf);
+    GI.TexParameteri(GL_TEXTURE_2D, 0x2802, ws); GI.TexParameteri(GL_TEXTURE_2D, 0x2803, wt);
+    GI.BindTexture(GL_TEXTURE_2D, (GLuint)was);
+    if (GI.GetError()) { g_sh[g_nsh++] = s; share_free(&g_sh[g_nsh - 1]); return NULL; }
+    if (GI.CopyImageSubData) GI.CopyImageSubData(game, GL_TEXTURE_2D, 0, 0, 0, 0, s.ours, GL_TEXTURE_2D, 0, 0, 0, 0, (GLsizei)w, (GLsizei)h, 1);
+    EGLContext ctx = GI.CurrentContext(); GLint dfb = 0, rfb = 0; int moved = 0;
+    GI.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb); GI.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+    for (int i = 0; i < g_nfba; i++) if (g_fba[i].tex == game && g_fba[i].ctx == ctx) {
+        GI.BindFramebuffer(GL_FRAMEBUFFER, g_fba[i].fbo);
+        GI.FramebufferTexture2D(GL_FRAMEBUFFER, g_fba[i].att, GL_TEXTURE_2D, s.ours, g_fba[i].level);
+        moved++;
+    }
+    GI.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfb); GI.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)rfb);
+    (void)GI.GetError();
+    g_sh[g_nsh++] = s; atomic_store_explicit(&g_any_share, 1, memory_order_release);
+    GLOG("GL texture %u (%ux%u RGBA8) shared with NVN via AHardwareBuffer -> tex %u (%d FBOs moved)", game, w, h, s.ours, moved);
+    return &g_sh[g_nsh - 1];
+}
+typedef struct { uint32_t name; nvn_texdesc *d; } tdesc_arg;
+static uint64_t tex_desc_big(void *a) {
+    tdesc_arg *x = a; pthread_once(&g_gi_once, gi_load);
+    if (!GI.CurrentContext || !GI.CurrentContext() || !GI.GetTexLevelParameteriv) return 0;
+    pthread_mutex_lock(&g_sh_mu);
+    gl_share_t *s = NULL; for (int i = 0; i < g_nsh; i++) if (g_sh[i].game == x->name) s = &g_sh[i];
+    if (!s) {
+        for (int k = 0; k < 8 && GI.GetError; k++) { GLenum pre = GI.GetError(); if (!pre) break; if (!g_pend_err) g_pend_err = pre; }
+        GLint w = 0, h = 0, fmt = 0, was = 0;
+        GI.GetIntegerv(GL_TEXTURE_BINDING_2D, &was); GI.BindTexture(GL_TEXTURE_2D, x->name);
+        GI.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1000, &w);
+        GI.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1001, &h);
+        GI.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1003, &fmt);
+        GI.BindTexture(GL_TEXTURE_2D, (GLuint)was);
+        if (!GI.GetError() && w > 0 && h > 0 && fmt == GL_RGBA8) s = share_make(x->name, (uint32_t)w, (uint32_t)h);
+    }
+    if (s) {
+        x->d->target = NVN_TEXTURE_TARGET_2D; x->d->format = NVN_FORMAT_RGBA8;
+        x->d->width = s->w; x->d->height = s->h; x->d->depth = 1; x->d->levels = 1; x->d->samples = 0; x->d->stride = 0;
+    }
+    pthread_mutex_unlock(&g_sh_mu);
+    return s != NULL;
+}
+int nvn_gl_tex_desc(uint32_t name, nvn_texdesc *d) { tdesc_arg a = {name, d}; return (int)gl_big(tex_desc_big, &a); }
+
+void nvn_gl_tex_bind(uint64_t serial, uint32_t name) {
+    pthread_mutex_lock(&g_sh_mu);
+    gl_share_t *s = NULL; for (int i = 0; i < g_nsh; i++) if (g_sh[i].game == name) s = &g_sh[i];
+    if (s && g_nsh_bind < 32) { AHardwareBuffer_acquire(s->ahb); g_sh_bind[g_nsh_bind++] = (gl_bind_t){serial, s->ahb}; atomic_store(&g_any_bind, 1); }
+    pthread_mutex_unlock(&g_sh_mu);
+}
+void nvn_gl_tex_release(uint64_t serial) {
+    if (!atomic_load_explicit(&g_any_bind, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_sh_mu);
+    for (int i = 0; i < g_nsh_bind; i++) if (g_sh_bind[i].serial == serial) { AHardwareBuffer_release(g_sh_bind[i].ahb); g_sh_bind[i--] = g_sh_bind[--g_nsh_bind]; }
+    pthread_mutex_unlock(&g_sh_mu);
+}
+AHardwareBuffer *vka_gl_ahb(uint64_t serial) {
+    AHardwareBuffer *b = NULL;
+    pthread_mutex_lock(&g_sh_mu);
+    for (int i = 0; i < g_nsh_bind && !b; i++) if (g_sh_bind[i].serial == serial) { b = g_sh_bind[i].ahb; AHardwareBuffer_acquire(b); }
+    pthread_mutex_unlock(&g_sh_mu);
+    return b;
+}
+
+#define GL_SYNC_DONE 1ull
+static uint64_t sync_from_gl_big(void *unused) {
+    (void)unused; pthread_once(&g_gi_once, gi_load);
+    void *s = GI.CreateSync ? GI.CreateSync(G.dpy, 0x30F9, NULL) : NULL;
+    if (s) { if (GI.Flush) GI.Flush(); return (uint64_t)(uintptr_t)s; }
+    if (GI.Finish) GI.Finish();
+    return GL_SYNC_DONE;
+}
+uint64_t nvn_gl_sync_from_gl(const void *glsync) { (void)glsync; return gl_big(sync_from_gl_big, NULL); }
+
+typedef struct { uint64_t h, ns; } swait_arg;
+static uint64_t sync_wait_big(void *a) {
+    swait_arg *x = a;
+    if (x->h == GL_SYNC_DONE) return 1;
+    if (!x->h || !GI.ClientWaitSync) return 0;
+    EGLint r = GI.ClientWaitSync(G.dpy, (void *)(uintptr_t)x->h, 0, x->ns == UINT64_MAX ? 0xFFFFFFFFFFFFFFFFull : x->ns);
+    return r == 0x30F6;
+}
+int nvn_gl_sync_wait(uint64_t h, uint64_t timeout_ns) { swait_arg a = {h, timeout_ns}; return (int)gl_big(sync_wait_big, &a); }
+
+static uint64_t sync_free_big(void *a) {
+    uint64_t h = (uint64_t)(uintptr_t)a;
+    if (h && h != GL_SYNC_DONE && GI.DestroySync) GI.DestroySync(G.dpy, (void *)(uintptr_t)h);
+    return 0;
+}
+void nvn_gl_sync_free(uint64_t h) { gl_big(sync_free_big, (void *)(uintptr_t)h); }
+
+typedef struct { uint64_t fence; uint32_t fenced, used; } gl_nsync_t;
+static gl_nsync_t g_ns[64];
+static gl_nsync_t *ns_of(const void *p) { return (const char *)p >= (const char *)g_ns && (const char *)p < (const char *)(g_ns + 64) ? (gl_nsync_t *)p : NULL; }
+uint64_t nvn_gl_sync_to_gl(uint64_t fence, uint32_t fenced) {
+    pthread_mutex_lock(&g_sh_mu);
+    gl_nsync_t *s = NULL; for (int i = 0; i < 64 && !s; i++) if (!g_ns[i].used) s = &g_ns[i];
+    if (s) *s = (gl_nsync_t){fence, fenced, 1};
+    pthread_mutex_unlock(&g_sh_mu);
+    return (uint64_t)(uintptr_t)s;
+}
+
+GLW(glGetError, GLenum, void) {
+    if (g_pend_err) { GLenum e = g_pend_err; g_pend_err = 0; return e; }
+    REAL(GLenum, glGetError, void); return r_glGetError ? r_glGetError() : 0;
+}
+GLW(glBindTexture, void, GLenum target, GLuint name) {
+    REAL(void, glBindTexture, GLenum, GLuint);
+    if (r_glBindTexture) r_glBindTexture(target, remap_tex(name));
+}
+GLW(glFramebufferTexture2D, void, GLenum target, GLenum att, GLenum textarget, GLuint tex, GLint level) {
+    REAL(void, glFramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint);
+    if (!r_glFramebufferTexture2D) return;
+    pthread_once(&g_gi_once, gi_load);
+    GLint fbo = 0;
+    if (GI.GetIntegerv) GI.GetIntegerv(target == GL_READ_FRAMEBUFFER ? GL_READ_FRAMEBUFFER_BINDING : GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+    EGLContext ctx = GI.CurrentContext ? GI.CurrentContext() : NULL;
+    pthread_mutex_lock(&g_sh_mu);
+    int i = 0; while (i < g_nfba && !(g_fba[i].ctx == ctx && g_fba[i].fbo == (GLuint)fbo && g_fba[i].att == att)) i++;
+    if (tex && i == g_nfba && g_nfba < 64) g_nfba++;
+    if (tex && i < g_nfba) g_fba[i] = (gl_fbatt_t){ctx, (GLuint)fbo, att, tex, level};
+    else if (!tex && i < g_nfba) g_fba[i] = g_fba[--g_nfba];
+    GLuint t = ours_of(tex);
+    pthread_mutex_unlock(&g_sh_mu);
+    r_glFramebufferTexture2D(target, att, textarget, t, level);
+}
+GLW(glDeleteFramebuffers, void, GLsizei n, const GLuint *fbs) {
+    REAL(void, glDeleteFramebuffers, GLsizei, const GLuint *);
+    pthread_once(&g_gi_once, gi_load);
+    EGLContext ctx = GI.CurrentContext ? GI.CurrentContext() : NULL;
+    pthread_mutex_lock(&g_sh_mu);
+    for (GLsizei k = 0; k < n && fbs; k++) for (int i = 0; i < g_nfba; i++) if (g_fba[i].ctx == ctx && g_fba[i].fbo == fbs[k]) g_fba[i--] = g_fba[--g_nfba];
+    pthread_mutex_unlock(&g_sh_mu);
+    if (r_glDeleteFramebuffers) r_glDeleteFramebuffers(n, fbs);
+}
+GLW(glDeleteTextures, void, GLsizei n, const GLuint *names) {
+    REAL(void, glDeleteTextures, GLsizei, const GLuint *);
+    if (atomic_load_explicit(&g_any_share, memory_order_acquire)) {
+        pthread_once(&g_gi_once, gi_load);
+        pthread_mutex_lock(&g_sh_mu);
+        for (GLsizei k = 0; k < n && names; k++) {
+            for (int i = 0; i < g_nsh; i++) if (g_sh[i].game == names[k]) { share_free(&g_sh[i]); break; }
+            for (int i = 0; i < g_nfba; i++) if (g_fba[i].tex == names[k]) g_fba[i--] = g_fba[--g_nfba];
+        }
+        pthread_mutex_unlock(&g_sh_mu);
+    }
+    if (r_glDeleteTextures) r_glDeleteTextures(n, names);
+}
+GLW(glWaitSync, void, void *s, GLbitfield flags, uint64_t timeout) {
+    gl_nsync_t *o = ns_of(s);
+    if (o) { mtl_wait(o->fence, 5000000000ull); return; }
+    REAL(void, glWaitSync, void *, GLbitfield, uint64_t);
+    if (r_glWaitSync) r_glWaitSync(s, flags, timeout);
+}
+GLW(glClientWaitSync, GLenum, void *s, GLbitfield flags, uint64_t timeout) {
+    gl_nsync_t *o = ns_of(s);
+    if (o) return mtl_wait(o->fence, 0) ? 0x911A : mtl_wait(o->fence, timeout) ? 0x911C : 0x911B;
+    REAL(GLenum, glClientWaitSync, void *, GLbitfield, uint64_t);
+    return r_glClientWaitSync ? r_glClientWaitSync(s, flags, timeout) : 0x911D;
+}
+GLW(glDeleteSync, void, void *s) {
+    gl_nsync_t *o = ns_of(s);
+    if (o) { pthread_mutex_lock(&g_sh_mu); o->used = 0; pthread_mutex_unlock(&g_sh_mu); return; }
+    REAL(void, glDeleteSync, void *);
+    if (r_glDeleteSync) r_glDeleteSync(s);
+}
+GLW(glIsSync, GLboolean, void *s) {
+    if (ns_of(s)) return ns_of(s)->used ? 1 : 0;
+    REAL(GLboolean, glIsSync, void *);
+    return r_glIsSync ? r_glIsSync(s) : 0;
 }
