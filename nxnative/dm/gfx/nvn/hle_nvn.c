@@ -319,10 +319,14 @@ NVN(nvnTextureBuilderSetPackagedTextureLayout, void, NVNtextureBuilder *b, const
     TB(b)->has_layout = l != NULL; if (l) memcpy(TB(b)->layout, l->layout, 8);
     TB(b)->d.pkg_block_h = l ? l->layout[0] + 1 : 0;
 }
+__attribute__((weak)) int nvn_gl_tex_desc(uint32_t name, nvn_texdesc *d) { (void)name; (void)d; return 0; }
+__attribute__((weak)) void nvn_gl_tex_bind(uint64_t serial, uint32_t name) { (void)serial; (void)name; }
+__attribute__((weak)) void nvn_gl_tex_release(uint64_t serial) { (void)serial; }
 NVN(nvnTextureBuilderSetGLTextureName, void, NVNtextureBuilder *b, uint32_t name) {
     TB(b)->gl_name = name;
-    if (!TB(b)->d.format) TB(b)->d.format = (NVNformat)0x25;
+    if (name) { nvn_texdesc d = {0}; if (nvn_gl_tex_desc(name, &d)) TB(b)->d = d; }
 }
+NVN(nvnTextureBuilderGetGLTextureName, uint32_t, const NVNtextureBuilder *b) { return ((const tex_builder_t *)b)->gl_name; }
 
 NVN(nvnTextureBuilderGetFlags, NVNtextureFlags, const NVNtextureBuilder *b) { return (NVNtextureFlags)((const tex_builder_t *)b)->d.flags; }
 static uint64_t g_layout_logged;
@@ -505,33 +509,8 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     o->has_layout = s->has_layout; o->has_pkg_data = s->pkg_data != NULL; memcpy(o->layout, s->layout, 8); o->set_swz = s->set_swz; o->stencil = s->stencil; o->swz = s->swz;
     nvn_tex_layout(&o->d, &o->L);
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
-    o->serial = nvn_new_serial(); mtl_tex_init(o);
-    #if !defined(__APPLE__)
-    if (s->gl_name && !o->mem && o->L.size) {
-        __attribute__((weak)) extern void *eglGetProcAddress(const char *);
-        typedef void (*P_GENFB)(int, unsigned *);
-        typedef void (*P_BINDFB)(unsigned, unsigned);
-        typedef void (*P_FBTEX2D)(unsigned, unsigned, unsigned, unsigned, int);
-        typedef void (*P_READPIX)(int, int, int, int, unsigned, unsigned, void *);
-        typedef void (*P_DELFB)(int, const unsigned *);
-        uint8_t *buf = calloc(1, o->L.size);
-        if (eglGetProcAddress && buf) {
-            P_GENFB pGenFb = (P_GENFB)eglGetProcAddress("glGenFramebuffers");
-            P_BINDFB pBindFb = (P_BINDFB)eglGetProcAddress("glBindFramebuffer");
-            P_FBTEX2D pFbTex2D = (P_FBTEX2D)eglGetProcAddress("glFramebufferTexture2D");
-            P_READPIX pReadPix = (P_READPIX)eglGetProcAddress("glReadPixels");
-            P_DELFB pDelFb = (P_DELFB)eglGetProcAddress("glDeleteFramebuffers");
-            if (pGenFb && pBindFb && pFbTex2D && pReadPix && pDelFb) {
-                unsigned fb = 0; pGenFb(1, &fb); pBindFb(0x8D40, fb);
-                pFbTex2D(0x8D40, 0x8CE0, 0x0DE1, s->gl_name, 0);
-                pReadPix(0, 0, (int)o->d.width, (int)o->d.height, 0x1908, 0x1401, buf);
-                pBindFb(0x8D40, 0); pDelFb(1, &fb);
-                static int gllog; if (gllog++ < 8) LOG("[nvn] GL texture %u (%ux%u fmt %#x) copied into NVN texture", s->gl_name, o->d.width, o->d.height, o->d.format);
-            }
-        }
-        if (buf) { o->mem = buf; o->d.flags |= NVN_TEXTURE_FLAGS_LINEAR; mtl_tex_cpu_written(o); }
-    }
-#endif
+        o->serial = nvn_new_serial(); mtl_tex_init(o);
+    if (s->gl_name && !o->mem) nvn_gl_tex_bind(o->serial, s->gl_name);
 
     
     {   // DM_NVN_TEXINFO=WxH also logs every texture of that size as it is initialized (render targets included): which ones share storage, and how their descriptions differ
@@ -568,7 +547,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     ft_add(o);
     return 1;
 }
-NVN(nvnTextureFinalize, void, NVNtexture *t) { ft_del(TX(t)->serial); mtl_tex_release(TX(t)); TX(t)->magic = 0; }
+NVN(nvnTextureFinalize, void, NVNtexture *t) { nvn_gl_tex_release(TX(t)->serial); ft_del(TX(t)->serial); mtl_tex_release(TX(t)); TX(t)->magic = 0; }
 NVN(nvnTextureGetFlags, NVNtextureFlags, const NVNtexture *t) { return (NVNtextureFlags)CTX(t)->d.flags; }
 NVN(nvnTextureGetWidth, int, const NVNtexture *t) { return (int)CTX(t)->d.width; }
 NVN(nvnTextureGetHeight, int, const NVNtexture *t) { return (int)CTX(t)->d.height; }
@@ -758,17 +737,24 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
 
 // ---------- Sync / events ----------
 NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) { (void)d; *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; return 1; }
-NVN(nvnSyncFinalize, void, NVNsync *s) { ((sync_t *)s)->magic = 0; }
+__attribute__((weak)) uint64_t nvn_gl_sync_from_gl(const void *glsync) { (void)glsync; return 0; }
+__attribute__((weak)) int nvn_gl_sync_wait(uint64_t h, uint64_t timeout_ns) { (void)h; (void)timeout_ns; return 0; }
+__attribute__((weak)) void nvn_gl_sync_free(uint64_t h) { (void)h; }
+__attribute__((weak)) uint64_t nvn_gl_sync_to_gl(uint64_t fence, uint32_t fenced) { (void)fence; (void)fenced; return 0; }
+NVN(nvnSyncFinalize, void, NVNsync *s) { sync_t *o = (sync_t *)s; if (o->fenced == 3) nvn_gl_sync_free(o->fence); o->magic = 0; }
 NVN(nvnSyncSetDebugLabel, void, NVNsync *s, const char *l) { (void)s; (void)l; }
-NVN_NOPROTO(nvnSyncCreateGLSync, NVNboolean, NVNsync *s, NVNdevice *d, void **glSync) {
-    (void)d;
-    if (s) *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 1};
-    if (glSync) *glSync = (void *)0x1;
-    return 1;
-}
 NVN_NOPROTO(nvnSyncInitializeFromFencedGLSync, NVNboolean, NVNsync *s, NVNdevice *d, const void *glSync, int flags) {
-    (void)d; (void)glSync; (void)flags;
-    if (s) *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 1};
+    (void)d; (void)flags;
+    uint64_t h = nvn_gl_sync_from_gl(glSync);
+    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), h ? 3 : 0, h};
+    return h != 0;
+}
+NVN_NOPROTO(nvnSyncCreateGLSync, NVNboolean, NVNsync *s, NVNdevice *d, void **glSync) {
+    (void)d; const sync_t *o = (const sync_t *)s;
+    if (!o || o->magic != MAGIC('S', 'Y', 'N', 'C') || !o->fenced || o->fenced == 3 || !glSync) return 0;
+    uint64_t h = nvn_gl_sync_to_gl(o->fence, o->fenced);
+    if (!h) return 0;
+    *glSync = (void *)(uintptr_t)h;
     return 1;
 }
 
@@ -779,15 +765,21 @@ static uint64_t g_frame;
 // (how Xenoblade Chronicles 3's render thread was found waiting in SyncWait on the acquire sync for its whole frame's GPU work)
 static int seq_on(void) { static uint64_t until; const char *e = getenv("DM_NVN_SEQ"); if (e && atoi(e)) { until = g_frame + (uint64_t)atoi(e); setenv("DM_NVN_SEQ", "0", 1); } return g_frame < until; }
 #define SEQ(...) do { if (seq_on()) { char sb_[256]; snprintf(sb_, sizeof sb_, __VA_ARGS__); LOG("[seq] f%llu t%lx %.3f %s", (unsigned long long)g_frame, (unsigned long)(uintptr_t)pthread_self(), now_ns() / 1e6, sb_); } } while (0)
-NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) { (void)q; (void)c; (void)f; ((sync_t *)s)->fenced = 1; ((sync_t *)s)->fence = nvn_fence_now(); SEQ("fence %p", (void *)s); }
+NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) { (void)q; (void)c; (void)f; sync_t *o = (sync_t *)s; if (o->fenced == 3) nvn_gl_sync_free(o->fence); o->fenced = 1; o->fence = nvn_fence_now(); SEQ("fence %p", (void *)s); }
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
 // A GPU-side wait on a sync: the host has a single Metal queue that executes submissions in order, so commands before the fence are always done first and nothing needs waiting. A sync not fenced yet (fenced later by another thread) is not waited for here; logged once
-NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) { (void)q; static int once; if (!((const sync_t *)s)->fenced && !once++) LOG("[nvn] QueueWaitSync: the sync object has no fence yet, the host does not wait"); return 1; }
+NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) {
+    (void)q; const sync_t *o = (const sync_t *)s;
+    if (o->fenced == 3) { nvn_gl_sync_wait(o->fence, 5000000000ull); return 1; }
+    static int once; if (!o->fenced && !once++) LOG("[nvn] QueueWaitSync: the sync object has no fence yet, the host does not wait");
+    return 1;
+}
 // ZCull data: the host does no ZCull, so there is nothing to save / restore
 NVN(nvnCommandBufferRestoreZCullData, void, NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; }
 NVN(nvnCommandBufferSaveZCullData, void, NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; }
 NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     const sync_t *o = (const sync_t *)s;
+    if (o->fenced == 3) return nvn_gl_sync_wait(o->fence, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     // Under asynchronous replay a sync is fenced while the replay thread records the command buffer the game just submitted, so an immediate
     // TIMEOUT for the not-yet-fenced object made Final Fantasy Resonance abort through nn::diag at start-up: wait for the queued jobs first.
     if (!o->fenced && nvn_async()) nvn_jobs_wait_queued(timeout);
