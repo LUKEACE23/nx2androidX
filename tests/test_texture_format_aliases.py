@@ -34,6 +34,7 @@ static void ft_del(uint64_t serial) {(void)serial;}
 static void ft_add(const tex_t *t) {(void)t;}
 void mtl_tex_release(tex_t *t) {(void)t;releases++;}
 void mtl_tex_init(const tex_t *t) {(void)t;}
+void nvn_gl_tex_bind(uint64_t serial, uint32_t name) {(void)serial;(void)name;}
 void mtl_tex_cpu_written(const tex_t *t) {(void)t;marks++;}
 uint64_t nvn_new_serial(void) {static uint64_t serial;return ++serial;}
 '''+init+r'''
