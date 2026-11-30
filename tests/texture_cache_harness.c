@@ -24,6 +24,7 @@ typedef struct vkimg {
 static unsigned written,uploads,created,dropped;
 static unsigned char retired[4096];
 static uint64_t g_tex_frame;
+static void *vka_gl_ahb(uint64_t serial) {(void)serial;return NULL;}
 static const vkfmt_t *vk_fmt(int format) {static vkfmt_t f;f=(vkfmt_t){.vk=format};return &f;}
 static vkimg_t *img_new(const tex_t *t,const vkfmt_t *f) {(void)t;vkimg_t *im=calloc(1,sizeof *im);assert(im);im->format=f->vk;im->img=(void*)(uintptr_t)++created;assert(created<sizeof retired);return im;}
 static void alias_link(vkimg_t *im) {(void)im;}
