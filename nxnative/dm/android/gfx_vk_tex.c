@@ -403,6 +403,38 @@ static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
     }
     for (int j = 0; j < n; j++) { vkimg_t *o = nvn_hm_get(&g_by_key, &ks[j]); if (!o) continue; nvn_hm_del(&g_by_key, &ks[j]); img_drop(o); g_img_evicted++; }
 }
+static vkimg_t *img_create_gl(const tex_t *t, const vkfmt_t *f) {
+    AHardwareBuffer *ahb = vka_gl_ahb(t->serial);
+    if (!ahb) return NULL;
+    vkimg_t *im = calloc(1, sizeof *im);
+    im->w = t->d.width ? t->d.width : 1; im->h = t->d.height ? t->d.height : 1;
+    im->d = im->layers = im->levels = im->samples = 1; im->target = t->d.target; im->nvn_format = t->d.format;
+    im->fmt = f->vk; im->vtype = VK_IMAGE_VIEW_TYPE_2D; im->aspect = aspect_of(f);
+    im->usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkExternalMemoryImageCreateInfo ei = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei, 0, VK_IMAGE_TYPE_2D, f->vk, {im->w, im->h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, im->usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkAndroidHardwareBufferPropertiesANDROID hp = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+    VkResult r = vkGetAndroidHardwareBufferPropertiesANDROID ? vkGetAndroidHardwareBufferPropertiesANDROID(V.dev, ahb, &hp) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    uint32_t mt = UINT32_MAX;
+    if (!r) { mt = vk_mem_type(hp.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0); if (mt == UINT32_MAX) mt = vk_mem_type(hp.memoryTypeBits, 0, 0); if (mt == UINT32_MAX) r = VK_ERROR_FORMAT_NOT_SUPPORTED; }
+    if (!r) r = vkCreateImage(V.dev, &ci, NULL, &im->img);
+    VkImportAndroidHardwareBufferInfoANDROID ii = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, NULL, ahb};
+    VkMemoryDedicatedAllocateInfo di = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &ii, im->img, VK_NULL_HANDLE};
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &di, hp.allocationSize, mt};
+    if (!r) r = vkAllocateMemory(V.dev, &ai, NULL, &im->mem);
+    if (!r) r = vkBindImageMemory(V.dev, im->img, im->mem, 0);
+    AHardwareBuffer_release(ahb);
+    if (r) {
+        VKRED_ONCE(97, "GL texture AHardwareBuffer import failed (%d): %ux%u", r, im->w, im->h);
+        if (im->img) vkDestroyImage(V.dev, im->img, NULL);
+        if (im->mem) vkFreeMemory(V.dev, im->mem, NULL);
+        free(im); return NULL;
+    }
+    im->gl_ahb = 1; im->gpu_w = 1; im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VKLOG("GL texture imported from AHardwareBuffer: serial %llu %ux%u", (unsigned long long)t->serial, im->w, im->h);
+    return im;
+}
+
 static vkimg_t *vk_tex_(const tex_t *t);
 vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     vkimg_t *im = vk_tex_(t); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[1] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return im; }
@@ -423,38 +455,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
         pthread_mutex_lock(&g_img_mu);
     vkimg_t *im = keyed ? texture_storage_lookup(&k, t) : nvn_hm_get(&g_by_serial, &t->serial);
     if (!im) {
-        if (!keyed && !t->mem) {
-            AHardwareBuffer *ahb = vka_gl_ahb(t->serial);
-            if (ahb) {
-                im = calloc(1, sizeof *im);
-                im->w = t->d.width ? t->d.width : 1; im->h = t->d.height ? t->d.height : 1;
-                im->d = im->layers = im->levels = im->samples = 1; im->target = t->d.target; im->nvn_format = t->d.format;
-                im->fmt = f->vk; im->vtype = VK_IMAGE_VIEW_TYPE_2D; im->aspect = aspect_of(f);
-                im->usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-                VkExternalMemoryImageCreateInfo ei = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
-                VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei, 0, VK_IMAGE_TYPE_2D, f->vk, {im->w, im->h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, im->usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
-                VkAndroidHardwareBufferPropertiesANDROID hp = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
-                VkResult r = vkGetAndroidHardwareBufferPropertiesANDROID ? vkGetAndroidHardwareBufferPropertiesANDROID(V.dev, ahb, &hp) : VK_ERROR_EXTENSION_NOT_PRESENT;
-                uint32_t mt = UINT32_MAX;
-                if (!r) { mt = vk_mem_type(hp.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0); if (mt == UINT32_MAX) mt = vk_mem_type(hp.memoryTypeBits, 0, 0); if (mt == UINT32_MAX) r = VK_ERROR_FORMAT_NOT_SUPPORTED; }
-                if (!r) r = vkCreateImage(V.dev, &ci, NULL, &im->img);
-                VkImportAndroidHardwareBufferInfoANDROID ii = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, NULL, ahb};
-                VkMemoryDedicatedAllocateInfo di = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &ii, im->img, VK_NULL_HANDLE};
-                VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &di, hp.allocationSize, mt};
-                if (!r) r = vkAllocateMemory(V.dev, &ai, NULL, &im->mem);
-                if (!r) r = vkBindImageMemory(V.dev, im->img, im->mem, 0);
-                AHardwareBuffer_release(ahb);
-                if (r) {
-                    VKRED_ONCE(97, "GL texture AHardwareBuffer import failed (%d): %ux%u", r, im->w, im->h);
-                    if (im->img) vkDestroyImage(V.dev, im->img, NULL);
-                    if (im->mem) vkFreeMemory(V.dev, im->mem, NULL);
-                    free(im); im = NULL;
-                } else {
-                    im->gl_ahb = 1; im->gpu_w = 1; im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-                    VKLOG("GL texture imported from AHardwareBuffer: serial %llu %ux%u", (unsigned long long)t->serial, im->w, im->h);
-                }
-            }
-        }
+                if (!keyed && !t->mem) im = img_create_gl(t, f);
         if (!im) {
             if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
             im = img_new(t, vk_fmt(k.d.format)); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
